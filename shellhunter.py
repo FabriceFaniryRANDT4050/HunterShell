@@ -219,7 +219,7 @@ class Scanner:
         if len(re.findall(rb"%[0-9a-fA-F]{2}", data[:100000])) > 5:
             self.child(unquote_to_bytes(data), where + " > url", depth)
         joined = re.sub(rb"""(['"])\s*[+.]\s*\1""", b"", data)
-        if joined != data:
+        if joined != data and kind(data) == "inconnu":
             self.child(joined, where + " > concaténation", depth)
 
 
