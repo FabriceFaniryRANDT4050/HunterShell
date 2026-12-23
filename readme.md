@@ -1,5 +1,7 @@
 # ShellHunter
 
+**Auteur : Fabrice Faniry RANDT** · version 2.0
+
 Scanner statique en Python qui recherche des payloads, reverse shells, webshells et shellcodes dans des fichiers de toute extension. Il utilise uniquement la bibliothèque standard, sans framework ni API externe. Les fichiers analysés ne sont jamais exécutés.
 
 ## Prérequis
@@ -9,7 +11,9 @@ Python 3.8 ou plus récent (recommandé). Aucune installation de paquet.
 ## Utilisation
 
 ```bash
+python shellhunter.py                             # mode interactif
 python shellhunter.py fichier.apk                 # un fichier
+python shellhunter.py dossier/ --no-color         # sans couleurs
 python shellhunter.py dossier/                    # un dossier et ses sous-dossiers
 python shellhunter.py dossier/ -v                 # affiche les étapes (stderr)
 python shellhunter.py dossier/ --log=scan.log     # enregistre le journal

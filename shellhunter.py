@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """ShellHunter : détection statique de payloads et reverse shells.
+Auteur : Fabrice Faniry RANDT
 Bibliothèque standard uniquement. Les fichiers analysés ne sont jamais exécutés.
-Usage : python shellhunter.py <fichier|dossier> [--json] [-v] [--log=scan.log]
+Usage : python shellhunter.py <fichier|dossier> [--json] [-v] [--log=scan.log] [--no-color]
+  -h, --help      affiche cette aide
+  --no-color      désactive les couleurs
   -v              affiche les étapes du scan (sur stderr)
   --log=FICHIER   enregistre le journal détaillé dans un fichier
 """
@@ -325,32 +328,125 @@ def files(target):
                 yield p
 
 
+AUTEUR = "Fabrice Faniry RANDT"
+VERSION = "2.0"
+COULEUR = False
+TEINTES = {"rouge": "91", "vert": "92", "jaune": "93", "cyan": "96", "gris": "90", "gras": "1"}
+
+
+def c(texte, *styles):
+    if not COULEUR:
+        return str(texte)
+    return f"\033[{';'.join(TEINTES[s] for s in styles)}m{texte}\033[0m"
+
+
+def teinte(score):
+    return "rouge" if score >= 75 else "jaune" if score >= 35 else "vert"
+
+
+def banniere():
+    ligne = c("═" * 62, "cyan")
+    print(ligne)
+    print(c("  >_ SHELLHUNTER", "cyan", "gras") + c(f"  v{VERSION}", "gris"))
+    print("  Détection statique de payloads, reverse shells et shellcodes")
+    print(c(f"  Auteur : {AUTEUR}", "vert"))
+    print(ligne)
+
+
+def progression(i, total, path):
+    if sys.stderr.isatty():
+        nom = propre(os.path.basename(path))[:30]
+        print(f"\r  [{i}/{total}] analyse de {nom:<30}", end="", file=sys.stderr, flush=True)
+
+
+def effacer():
+    if sys.stderr.isatty():
+        print("\r" + " " * 60 + "\r", end="", file=sys.stderr, flush=True)
+
+
+def afficher(r):
+    erreur = r["verdict"].startswith("ERREUR")
+    col = "jaune" if erreur else teinte(r["score"])
+    plein = round(r["score"] / 5)
+    print(f"\n{c('┌─', col)} {c(propre(r['fichier']), 'gras')} {c('(' + r['type'] + ')', 'gris')}")
+    print(f"{c('│', col)}  {c('█' * plein, col)}{c('░' * (20 - plein), 'gris')} "
+          f"{r['score']:>3}/100  {c(propre(r['verdict']), col, 'gras')}")
+    for a in r["alertes"]:
+        print(f"{c('│', col)}  {c('●', teinte(a['score']))} {a['regle']} {c('+' + str(a['score']), 'gris')}")
+        print(f"{c('│', col)}      {c('où     :', 'gris')} {a['ou']}")
+        if a["preuve"]:
+            print(f"{c('│', col)}      {c('preuve :', 'gris')} {c(a['preuve'], 'cyan')}")
+    print(c("└" + "─" * 40, col))
+
+
+def resume(results, duree):
+    erreurs = sum(r["verdict"].startswith("ERREUR") for r in results)
+    mal = sum(r["score"] >= 75 for r in results)
+    sus = sum(35 <= r["score"] < 75 for r in results)
+    print(c("\n  RÉSUMÉ", "cyan", "gras"))
+    print(f"  Fichiers analysés : {len(results)}  ({duree:.2f} s)")
+    print(c(f"  Malveillants probables : {mal}", "rouge"))
+    print(c(f"  Suspects               : {sus}", "jaune"))
+    print(c(f"  Rien détecté           : {len(results) - mal - sus - erreurs}", "vert"))
+    if erreurs:
+        print(c(f"  Erreurs                : {erreurs}", "jaune"))
+
+
 def main():
+    global COULEUR
+    for flux in (sys.stdout, sys.stderr):
+        if hasattr(flux, "reconfigure"):
+            flux.reconfigure(errors="replace")
     opts = sys.argv[1:]
+    if "-h" in opts or "--help" in opts:
+        print(__doc__)
+        return
     logfile = next((a[6:] for a in opts if a.startswith("--log=")), None)
-    args = [a for a in opts if a not in ("--json", "-v") and not a.startswith("--log=")]
+    args = [a for a in opts if a not in ("--json", "-v", "--no-color") and not a.startswith("--log=")]
+    en_json = "--json" in opts
+    COULEUR = (sys.stdout.isatty() and not en_json and "--no-color" not in opts
+               and "NO_COLOR" not in os.environ)
+    if COULEUR and os.name == "nt":
+        os.system("")                 # active les couleurs ANSI sous Windows
+    if not en_json:
+        banniere()
+    if not args and not en_json and sys.stdin.isatty():
+        try:
+            saisie = input(c("\n  shellhunter> ", "vert", "gras") + "fichier ou dossier à analyser : ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if saisie.strip():
+            args = [saisie.strip().strip("\"'")]
     if len(args) != 1 or not os.path.exists(args[0]):
-        sys.exit(__doc__)
-    # le journal ne doit pas écraser ni alimenter un fichier analysé
+        sys.exit("Cible absente ou introuvable. Aide : python shellhunter.py --help")
     target = os.path.realpath(args[0])
     if logfile and os.path.commonpath([target, os.path.realpath(logfile)]) == target:
         sys.exit("Placez le fichier journal hors de la cible analysée.")
     setup_log("-v" in opts, logfile)
-    results = []
-    for path in files(args[0]):
-        try:
-            results.append(analyse(path))
-        except Exception as e:
-            log(f"Erreur sur {path} : {e}", level=logging.ERROR)
-            results.append({"fichier": path, "type": "?", "score": 0,
-                            "verdict": f"ERREUR : {e}", "alertes": []})
-    if "--json" in sys.argv:
+
+    results, debut = [], time.perf_counter()
+    liste = list(files(args[0]))
+    try:
+        for i, path in enumerate(liste, 1):
+            if not en_json and "-v" not in opts:
+                progression(i, len(liste), path)
+            try:
+                r = analyse(path)
+            except Exception as e:
+                log(f"Erreur sur {path} : {e}", level=logging.ERROR)
+                r = {"fichier": path, "type": "?", "score": 0,
+                     "verdict": f"ERREUR : {e}", "alertes": []}
+            results.append(r)
+            if not en_json:
+                effacer()
+                afficher(r)
+    except KeyboardInterrupt:
+        sys.exit("\nAnalyse interrompue : résultats incomplets.")
+    if en_json:
         print(json.dumps(results, indent=2, ensure_ascii=False))
     else:
-        for r in results:
-            print(f"\n[{r['verdict']}] {r['score']}/100  {r['fichier']!r}  ({r['type']})")
-            for a in r["alertes"]:
-                print(f"   - {a['regle']} (+{a['score']}) dans {a['ou']}\n     {a['preuve']}")
+        resume(results, time.perf_counter() - debut)
     sys.exit(1 if any(r["score"] >= 35 or r["verdict"].startswith("ERREUR") for r in results) else 0)
 
 
