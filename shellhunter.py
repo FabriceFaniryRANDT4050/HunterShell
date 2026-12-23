@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ShellHunter : détection statique de payloads, reverse shells et shellcodes.
 Auteur : Fabrice Faniry RANDT
-Version : 2.1 (Analyse PE/ELF native, entropie locale, réduction des faux positifs)
+Version : 2.1 (Analyse PE/ELF native, entropie locale, réduction des faux positifs, progression %)
 Bibliothèque standard uniquement. Les fichiers analysés ne sont jamais exécutés.
 Usage : python shellhunter.py <fichier|dossier> [--json] [-v] [--log=scan.log] [--no-color]
   -h, --help      affiche cette aide
@@ -225,10 +225,28 @@ def delta_xor(data, size):
 
 
 class Scanner:
-    def __init__(self):
+    def __init__(self, progress_cb=None):
         self.findings, self.seen = {}, set()
         self.budget, self.items = BUDGET, 0
         self.benign_score = 0
+        self.progress_cb = progress_cb
+        self._last_tick = 0.0
+        self._work_done = 0
+        self._work_total = 1
+
+    def tick(self, step=1, pct_override=None):
+        """Met à jour la progression en pourcentage en temps réel."""
+        if not self.progress_cb:
+            return
+        self._work_done += step
+        now = time.perf_counter()
+        if now - self._last_tick >= 0.08 or pct_override is not None:
+            self._last_tick = now
+            if pct_override is not None:
+                pct = pct_override
+            else:
+                pct = min(99, int(self._work_done * 100 / max(1, self._work_total)))
+            self.progress_cb(pct)
 
     def add(self, name, score, where, proof=b""):
         if name not in self.findings:
@@ -264,12 +282,19 @@ class Scanner:
 
         if depth == 0:
             self.detect_benign_context(data)
+            self._work_total = len(RULES) + len(SHELLCODE) + 8
+            self._work_done = 0
+            self.tick(0, pct_override=2)
+        else:
+            # Fait progresser légèrement sur les couches internes (ex. entrées APK/ZIP)
+            self._work_total += 1
+            self.tick(1)
 
         for name, score, rx in RULES:
-            # Les marqueurs PDF n'ont de sens que dans un PDF
+            if depth == 0:
+                self.tick(1)
             if name.startswith("PDF") and b"%PDF" not in data[:1024] and "pdf" not in where.lower():
                 continue
-            # Évite les faux positifs /system/bin/sh dans des binaires système Linux légitimes
             if name == "Java/Android : exécution de shell" and k == "elf":
                 continue
             m = rx.search(data)
@@ -277,7 +302,8 @@ class Scanner:
                 self.add(name, score, where, m.group(0))
 
         for name, score, rx in SHELLCODE:
-            # Dans un gros binaire compilé, un accès PEB ou un petit NOP sled seul est fréquent
+            if depth == 0:
+                self.tick(1)
             if k in ("exe", "elf") and score <= 25 and len(data) > 65536:
                 continue
             m = rx.search(data)
@@ -288,13 +314,25 @@ class Scanner:
             self.analyze_pe(data, where)
         elif k == "elf":
             self.analyze_elf(data, where)
+        if depth == 0:
+            self.tick(2)
 
         if " > xor " not in where:
             self.xor(data, where, depth)
+        if depth == 0:
+            self.tick(2)
 
         self.check_local_entropy(data, where, k)
+        if depth == 0:
+            self.tick(1)
+
         self.structure(data, where, depth, k)
+        if depth == 0:
+            self.tick(2)
+
         self.decode(data, where, depth, k)
+        if depth == 0:
+            self.tick(0, pct_override=100)
 
     def analyze_pe(self, data, where):
         """Analyse statique native des en-têtes PE (sections anormales, RWX, imports)."""
@@ -328,11 +366,9 @@ class Scanner:
                 if any(raw_name.upper().startswith(p) for p in PACKER_SECTIONS):
                     packed_sections.append(raw_name.decode("latin-1", "replace"))
 
-                # Section vide sur disque mais allouée en mémoire (décompression runtime)
                 if raw_size == 0 and virt_size > 8192 and is_exec:
                     self.add("PE : section exécutable vide sur disque (unpacking mémoire)", 55, where, raw_name)
 
-                # Entropie élevée dans une section spécifique
                 if raw_size > 2048 and raw_ptr + raw_size <= len(data):
                     sec_ent = entropy(data[raw_ptr:raw_ptr + raw_size])
                     if sec_ent > 7.5 and not self.benign_score:
@@ -346,7 +382,6 @@ class Scanner:
                 self.add("PE : section mémoire à la fois inscriptible et exécutable (RWX)", score, where,
                          ", ".join(rwx_sections).encode())
 
-            # Recherche d'APIs d'injection / téléchargement
             found_apis = []
             api_score = 0
             for api, pts in PE_DANGEROUS_IMPORTS.items():
@@ -364,8 +399,8 @@ class Scanner:
         if len(data) < 52:
             return
         try:
-            ei_class = data[4]   # 1 = 32-bit, 2 = 64-bit
-            ei_data = data[5]    # 1 = little-endian, 2 = big-endian
+            ei_class = data[4]
+            ei_data = data[5]
             if ei_class not in (1, 2) or ei_data not in (1, 2):
                 return
             endian = "<" if ei_data == 1 else ">"
@@ -454,7 +489,6 @@ class Scanner:
                 self.child(plain, f"{where} > xor 0x{key.hex()}", depth)
 
     def structure(self, data, where, depth, k):
-        # Données cachées après la fin d'une image
         if data.startswith(IMAGES):
             if k == "png":
                 p = data.find(b"IEND")
@@ -496,7 +530,12 @@ class Scanner:
     def unzip(self, data, where, depth):
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as z:
-                for info in z.infolist()[:MAX_ITEMS]:
+                entries = z.infolist()[:MAX_ITEMS]
+                if depth == 0 and entries:
+                    self._work_total += len(entries)
+                for info in entries:
+                    if depth == 0:
+                        self.tick(1)
                     if info.is_dir():
                         continue
                     if info.filename.lower().endswith("vbaproject.bin"):
@@ -545,7 +584,6 @@ class Scanner:
         if len(re.findall(rb"%[0-9a-fA-F]{2}", data[:100000])) > 5:
             self.child(unquote_to_bytes(data), where + " > url", depth)
 
-        # Reconstitution chr(XX) / String.fromCharCode(...)
         chrs = re.findall(rb"(?:chr|fromCharCode)\s*\(\s*((?:\d{2,3}\s*,\s*)*\d{2,3})\s*\)", data)
         for seq in chrs[:50]:
             try:
@@ -555,25 +593,22 @@ class Scanner:
             except ValueError:
                 pass
 
-        # Détection de chaînes inversées (ex. "pct/ved/")
         if len(data) <= MAX_UNPACK and " > inversé" not in where:
             rev = data[::-1]
             if any(m in rev for m in MARKERS):
                 self.add("Payload inversé en mémoire", 65, where)
                 self.child(rev, where + " > inversé", depth)
 
-        # Détection ROT13
         if re.search(rb"rot13", data, re.I) and len(data) <= MAX_UNPACK and " > rot13" not in where:
             rot = codecs.encode(data.decode("latin-1"), "rot_13").encode("latin-1")
             self.child(rot, where + " > rot13", depth)
 
-        # Shellcode écrit en texte sur plusieurs lignes
         if k == "inconnu" and data.count(b"\\x") >= 20:
-            compact = re.sub(rb'''['"][\s+.\\]*b?['"]''', b"", data)
+            compact = re.sub(rb"""['"][\s+.\\]*b?['"]""", b"", data)
             if compact != data:
                 self.child(compact, where + " > lignes jointes", depth)
 
-        joined = re.sub(rb'''(['"])\s*[+.]\s*\1''', b"", data)
+        joined = re.sub(rb"""(['"])\s*[+.]\s*\1""", b"", data)
         if joined != data and k == "inconnu":
             self.child(joined, where + " > concaténation", depth)
 
@@ -597,10 +632,12 @@ def compute_final_score(findings, benign_score):
     return min(100, int(round(raw_score)))
 
 
-def analyse(path):
-    s = Scanner()
+def analyse(path, progress_cb=None):
+    s = Scanner(progress_cb=progress_cb)
     start = time.perf_counter()
     log(f"=== Début : {path}")
+    if progress_cb:
+        progress_cb(0)
     with open(path, "rb") as f:
         data = f.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
@@ -620,6 +657,8 @@ def analyse(path):
         s.add("Extension trompeuse", 70 if danger else 25, path, f".{ext} mais contenu {real}".encode())
 
     s.scan(data, basename)
+    if progress_cb:
+        progress_cb(100)
     found = sorted(s.findings.values(), key=lambda x: -x["score"])
     score = compute_final_score(found, s.benign_score)
     verdict = "MALVEILLANT PROBABLE" if score >= 75 else "SUSPECT" if score >= 35 else "RIEN DÉTECTÉ"
@@ -663,15 +702,20 @@ def banniere():
     print(ligne)
 
 
-def progression(i, total, path):
+def progression(i, total, path, pct=0):
+    """Affiche une barre de progression visuelle avec pourcentage en temps réel."""
     if sys.stderr.isatty():
-        nom = propre(os.path.basename(path))[:30]
-        print(f"\r  [{i}/{total}] analyse de {nom:<30}", end="", file=sys.stderr, flush=True)
+        nom = propre(os.path.basename(path))[:24]
+        global_pct = min(100, int(((i - 1) + pct / 100.0) * 100 / max(1, total)))
+        rempli = round(global_pct / 5)
+        barre = c("━" * rempli, "cyan") + c("─" * (20 - rempli), "gris")
+        ligne = f"\r  [{i}/{total}] {barre} {c(f'{global_pct:>3}%', 'cyan', 'gras')}  {nom:<24}"
+        print(ligne, end="", file=sys.stderr, flush=True)
 
 
 def effacer():
     if sys.stderr.isatty():
-        print("\r" + " " * 60 + "\r", end="", file=sys.stderr, flush=True)
+        print("\r" + " " * 78 + "\r", end="", file=sys.stderr, flush=True)
 
 
 def afficher(r):
@@ -737,12 +781,14 @@ def main():
 
     results, debut = [], time.perf_counter()
     liste = list(files(args[0]))
+    show_prog = not en_json and "-v" not in opts
     try:
         for i, path in enumerate(liste, 1):
-            if not en_json and "-v" not in opts:
-                progression(i, len(liste), path)
+            cb = (lambda pct, idx=i, tot=len(liste), p=path: progression(idx, tot, p, pct)) if show_prog else None
+            if cb:
+                cb(0)
             try:
-                r = analyse(path)
+                r = analyse(path, progress_cb=cb)
             except Exception as e:
                 log(f"Erreur sur {path} : {e}", level=logging.ERROR)
                 r = {"fichier": path, "type": "?", "score": 0,
