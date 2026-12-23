@@ -64,6 +64,27 @@ RULES = [(n, s, re.compile(p, re.I)) for n, s, p in [
     ("Permission Android sensible", 15, rb"android\.permission\.(SEND_SMS|READ_SMS|RECORD_AUDIO|BIND_ACCESSIBILITY_SERVICE|REQUEST_INSTALL_PACKAGES)"),
 ]]
 
+# Structures de shellcode (octets bruts : casse stricte)
+SHELLCODE = [(n, s, re.compile(p)) for n, s, p in [
+    ("Shikata Ga Nai (décodeur XOR polymorphe)", 85,
+     rb"\xd9\x74\x24\xf4(?=[\s\S]{0,20}?[\x58-\x5f])(?=[\s\S]{0,32}?\x31[\x40-\x7f])"),
+    ("Décodeur XOR x64", 80, rb"\x48\x8d\x05\xef\xff\xff\xff[\s\S]{0,4}?\x48\x31"),
+    ("Décodeur XOR jmp/call/pop", 75,
+     rb"\xeb[\x08-\x30][\x58-\x5f][\s\S]{0,12}?[\x30\x31\x80][\s\S]{1,6}?\xe2[\x80-\xff][\s\S]{0,8}?\xe8[\s\S]\xff\xff\xff"),
+    ("GetPC call+4 (encodeur)", 60, rb"\xe8\xff\xff\xff\xff\xc0"),
+    ("Amorce de shellcode Windows (block_api)", 85,
+     rb"\xfc\xe8[\x82\x89\x8f]\x00\x00\x00|\xfc\x48\x83\xe4\xf0\xe8"),
+    ("Résolution d'API par hachage ROR13", 70, rb"\xc1\xcf\x0d\x01\xc7|\x41\xc1\xc9\x0d\x41\x01\xc1"),
+    ("Shellcode Linux execve /bin/sh", 80, rb"\x68//sh\x68/bin|\x48[\xb8-\xbf]/bin/(/sh|sh\x00)(?=[\s\S]{0,32}?\x0f\x05)"),
+    ("Accès au PEB (indice faible)", 20, rb"\x64\xa1\x30\x00\x00\x00"),
+    ("Traîneau NOP", 25, rb"\x90{32,}"),
+]]
+
+# Textes connus recherchés sous un chiffrement XOR
+MARKERS = [b"This program cannot be run", b"/dev/tcp/", b"/system/bin/sh", b"/bin/sh -i",
+           b"cmd.exe /c", b"powershell -", b"socket.socket", b"meterpreter",
+           b"VirtualAlloc", b"CreateRemoteThread", b"WSAStartup"]
+
 B64 = re.compile(rb"[A-Za-z0-9+/]{24,}={0,2}")
 HEX = re.compile(rb"(?:(?:\\x|0x)?[0-9a-fA-F]{2}[, ]?){20,}")
 WIDE = re.compile(rb"(?:[\x20-\x7e]\x00){6,}")
@@ -90,6 +111,11 @@ def inflate(raw, wbits=15):
         return zlib.decompressobj(wbits).decompress(raw, MAX_UNPACK)
     except zlib.error:
         return b""
+
+
+def delta_xor(data, size):
+    n = len(data) - size
+    return (int.from_bytes(data[:n], "big") ^ int.from_bytes(data[size:], "big")).to_bytes(n, "big")
 
 
 class Scanner:
@@ -130,8 +156,44 @@ class Scanner:
             if m:
                 self.add(name, score, where, m.group(0))
 
+        for name, score, rx in SHELLCODE:
+            m = rx.search(data)
+            if m:
+                self.add(name, score, where, m.group(0).hex(" ").encode())
+
+        if " > xor " not in where:
+            self.xor(data, where, depth)
         self.structure(data, where, depth)
         self.decode(data, where, depth)
+
+    def xor(self, data, where, depth):
+        """XOR à clé de 1 à 4 octets, sans essayer toutes les clés.
+        Comme (a^k)^(b^k) == a^b, la différence entre octets distants de la
+        longueur de clé ne dépend pas de la clé : on y cherche les marqueurs."""
+        found = set()
+        for size in range(1, 5):
+            if len(data) <= size:
+                return
+            delta = delta_xor(data, size)
+            for mark in MARKERS:
+                if len(mark) < size + 5:
+                    continue
+                pos = delta.find(delta_xor(mark, size))
+                if pos < 0:
+                    continue
+                key = bytearray(size)
+                for j in range(size):
+                    key[(pos + j) % size] = data[pos + j] ^ mark[j]
+                key = bytes(key)
+                if not any(key) or key in found or len(found) >= 5:
+                    continue          # clé nulle = texte en clair
+                found.add(key)
+                self.add("Contenu chiffré par XOR", 65, where,
+                         f"clé 0x{key.hex()} -> {mark.decode()} (position {pos})".encode("latin-1"))
+                plain = data[:MAX_UNPACK]
+                stream = (key * (len(plain) // size + 1))[:len(plain)]
+                plain = (int.from_bytes(plain, "big") ^ int.from_bytes(stream, "big")).to_bytes(len(plain), "big")
+                self.child(plain, f"{where} > xor 0x{key.hex()}", depth)
 
     def structure(self, data, where, depth):
         k = kind(data)
@@ -218,6 +280,11 @@ class Scanner:
             self.child(binascii.unhexlify(h[:len(h) // 2 * 2]), where + " > hex", depth)
         if len(re.findall(rb"%[0-9a-fA-F]{2}", data[:100000])) > 5:
             self.child(unquote_to_bytes(data), where + " > url", depth)
+        # shellcode écrit en texte sur plusieurs lignes : "\x.." "\x.."
+        if kind(data) == "inconnu" and data.count(b"\\x") >= 20:
+            compact = re.sub(rb"""['"][\s+.\\]*b?['"]""", b"", data)
+            if compact != data:
+                self.child(compact, where + " > lignes jointes", depth)
         joined = re.sub(rb"""(['"])\s*[+.]\s*\1""", b"", data)
         if joined != data and kind(data) == "inconnu":
             self.child(joined, where + " > concaténation", depth)
