@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""ShellHunter : détection statique de payloads et reverse shells.
+Bibliothèque standard uniquement. Les fichiers analysés ne sont jamais exécutés.
+Usage : python shellhunter.py <fichier|dossier> [--json]
+"""
+import base64, binascii, io, json, math, os, re, sys, zipfile, zlib
+from collections import Counter
+from urllib.parse import unquote_to_bytes
+
+MAX_FILE = 50 * 1024 * 1024     # taille max lue par fichier
+MAX_UNPACK = 20 * 1024 * 1024   # taille max par élément décompressé
+BUDGET = 200 * 1024 * 1024      # total décompressé max (anti zip-bomb)
+MAX_DEPTH = 4                   # profondeur de récursion
+MAX_ITEMS = 2000                # nombre d'éléments max par fichier
+
+# (nom, score, expression régulière)
+RULES = [(n, s, re.compile(p, re.I)) for n, s, p in [
+    ("Reverse shell /dev/tcp", 90, rb"/dev/(tcp|udp)/[\w.$\-{}]+/[\w$]+"),
+    ("Netcat avec exécution de shell", 85, rb"\bn(c|cat|etcat)\b[^\n]{0,80}\s-[a-z]*[ec]\s+['\"]?(/bin/|cmd|powershell|(ba)?sh\b)"),
+    ("Reverse shell par FIFO", 90, rb"mkfifo\s+\S+.{0,120}?\|\s*(/bin/)?(ba)?sh\b.{0,120}?\b(nc|ncat|openssl)\b"),
+    ("Shell interactif redirigé", 75, rb"\b(ba|z)?sh\s+-i\s*[0-9]?>&"),
+    ("Socat avec exécution", 85, rb"\bsocat\b[^\n]{0,120}\bexec:"),
+    ("Python : socket + shell", 85, rb"socket\.socket\(.{0,400}?(os\.dup2|pty\.spawn|subprocess\.(call|Popen|run))"),
+    ("PHP : socket + exécution", 85, rb"fsockopen\s*\(.{0,300}?\b(exec|shell_exec|system|passthru|proc_open)\s*\("),
+    ("Perl/Ruby reverse shell", 80, rb"(use\s+Socket.{0,300}?exec\s*\(?\s*['\"]/bin/|TCPSocket\.(new|open).{0,200}?(exec|/bin/))"),
+    ("PowerShell TCPClient", 80, rb"Net\.Sockets\.TCPClient"),
+    ("PowerShell encodé/caché", 65, rb"powershell(\.exe)?[^\n]{0,100}\s-(enc|encodedcommand|e|w\s+hidden|windowstyle\s+hidden)\b"),
+    ("Téléchargement puis exécution", 70, rb"(curl|wget)\s[^\n|;]{0,200}\|\s*(sudo\s+)?(ba)?sh\b|IEX\s*\(.{0,100}?DownloadString"),
+    ("Webshell PHP", 85, rb"\b(eval|assert|system|exec|shell_exec|passthru)\s*\(\s*(base64_decode\s*\()?\s*\$_(GET|POST|REQUEST|COOKIE)"),
+    ("Exécution de code encodé", 60, rb"(eval|exec)\s*\(\s*(base64\.b64decode|base64_decode|gzinflate|atob|zlib\.decompress)"),
+    ("Charge Meterpreter/Metasploit", 90, rb"meterpreter|com[./]metasploit[./]stage|ReflectiveLoader"),
+    ("Java/Android : exécution de shell", 40, rb"Ljava/lang/Runtime;.{0,2000}?/system/bin/sh|/system/bin/sh"),
+    ("Chargement dynamique de code Android", 25, rb"DexClassLoader"),
+    ("API d'injection Windows", 60, rb"VirtualAllocEx.{0,3000}?(WriteProcessMemory|CreateRemoteThread)"),
+    ("PDF : lancement de programme", 70, rb"/Launch\b"),
+    ("PDF : JavaScript", 35, rb"/(JavaScript|JS)\b\s*[(<\d]"),
+    ("PDF : action automatique", 15, rb"/(OpenAction|AA)\b"),
+    ("Permission Android sensible", 15, rb"android\.permission\.(SEND_SMS|READ_SMS|RECORD_AUDIO|BIND_ACCESSIBILITY_SERVICE|REQUEST_INSTALL_PACKAGES)"),
+]]
+
+B64 = re.compile(rb"[A-Za-z0-9+/]{24,}={0,2}")
+HEX = re.compile(rb"(?:(?:\\x|0x)?[0-9a-fA-F]{2}[, ]?){20,}")
+WIDE = re.compile(rb"(?:[\x20-\x7e]\x00){6,}")
+IMAGES = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8")
+MAGIC = {b"MZ": "exe", b"\x7fELF": "elf", b"%PDF": "pdf", b"PK\x03\x04": "zip",
+         b"\x89PNG": "png", b"\xff\xd8\xff": "jpg", b"GIF8": "gif", b"dex\n": "dex"}
+EXPECTED = {"png": {"png"}, "jpg": {"jpg"}, "jpeg": {"jpg"}, "gif": {"gif"},
+            "pdf": {"pdf"}, "apk": {"zip"}, "zip": {"zip"}, "docx": {"zip"},
+            "exe": {"exe"}, "dll": {"exe"}}
+
+
+def kind(data):
+    return next((v for k, v in MAGIC.items() if data.startswith(k)), "inconnu")
+
+
+def entropy(data):
+    n = len(data)
+    return -sum(c / n * math.log2(c / n) for c in Counter(data).values()) if n else 0.0
+
+
+def inflate(raw, wbits=15):
+    """Décompression bornée : ne dépasse jamais MAX_UNPACK."""
+    try:
+        return zlib.decompressobj(wbits).decompress(raw, MAX_UNPACK)
+    except zlib.error:
+        return b""
+
+
+class Scanner:
+    def __init__(self):
+        self.findings, self.seen = {}, set()
+        self.budget, self.items = BUDGET, 0
+
+    def add(self, name, score, where, proof=b""):
+        if name not in self.findings:
+            text = proof[:100].decode("latin-1")
+            text = "".join(c if c.isprintable() else "." for c in text)
+            where = "".join(c if c.isprintable() else "?" for c in where)
+            self.findings[name] = {"regle": name, "score": score, "ou": where, "preuve": text}
+
+    def child(self, data, where, depth):
+        if len(data) < 8 or self.budget <= 0:
+            return
+        self.budget -= len(data)
+        self.scan(data, where, depth + 1)
+
+    def scan(self, data, where, depth=0):
+        key = hash(data)
+        if key in self.seen:
+            return
+        if depth > MAX_DEPTH or self.items >= MAX_ITEMS:
+            self.add("Analyse incomplète (limite atteinte)", 30, where)
+            return
+        self.seen.add(key)
+        self.items += 1
+
+        for name, score, rx in RULES:
+            # les marqueurs PDF n'ont de sens que dans un PDF
+            if name.startswith("PDF") and b"%PDF" not in data[:1024] and "pdf" not in where.lower():
+                continue
+            m = rx.search(data)
+            if m:
+                self.add(name, score, where, m.group(0))
+
+        self.structure(data, where, depth)
+        self.decode(data, where, depth)
+
+    def structure(self, data, where, depth):
+        k = kind(data)
+        # Données cachées après la fin d'une image
+        if data.startswith(IMAGES):
+            if k == "png":
+                p = data.find(b"IEND")
+                end = p + 8 if p >= 0 else -1
+            elif k == "jpg":
+                p = data.rfind(b"\xff\xd9")
+                end = p + 2 if p >= 0 else -1
+            else:
+                p = data.rfind(b"\x3b")
+                end = p + 1 if p >= 0 else -1
+            tail = data[end:].strip(b"\x00\r\n ") if end > 0 else b""
+            if len(tail) > 16:
+                self.add("Données ajoutées après l'image", 35, where, tail)
+                if kind(tail) in ("exe", "elf", "zip", "dex"):
+                    self.add("Exécutable/archive caché dans une image", 75, where, tail)
+                self.child(tail, where + " > fin d'image", depth)
+            if re.search(rb"<\?php|<script[\s>]", data, re.I):
+                self.add("Code script dans une image", 70, where)
+
+        if zipfile.is_zipfile(io.BytesIO(data)):
+            self.unzip(data, where, depth)
+
+        if k == "pdf":
+            # Noms PDF obfusqués : /J#61vaScript -> /JavaScript
+            clean = re.sub(rb"#([0-9a-fA-F]{2})", lambda m: bytes([int(m[1], 16)]), data)
+            if clean != data:
+                self.child(clean, where + " > noms PDF décodés", depth)
+            for i, m in enumerate(re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S)):
+                self.child(inflate(m[1]), f"{where} > flux PDF {i}", depth)
+
+        if data.startswith(b"\x1f\x8b"):
+            self.child(inflate(data, 31), where + " > gzip", depth)
+
+        if k in ("exe", "elf") and len(data) > 4096 and entropy(data) > 7.2:
+            self.add("Binaire compressé/chiffré (packer probable)", 35, where)
+
+    def unzip(self, data, where, depth):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                for info in z.infolist()[:MAX_ITEMS]:
+                    if info.is_dir():
+                        continue
+                    if info.flag_bits & 1:
+                        self.add("Archive chiffrée (contenu non vérifiable)", 30, where)
+                        continue
+                    if info.file_size > MAX_UNPACK or self.budget <= 0:
+                        self.add("Analyse incomplète (limite atteinte)", 30, where)
+                        continue
+                    try:
+                        with z.open(info) as f:   # lecture en mémoire, sans extraction
+                            content = f.read(MAX_UNPACK)
+                    except Exception:
+                        self.add("Entrée d'archive illisible", 20, where)
+                        continue
+                    self.child(content, f"{where} > {info.filename}", depth)
+        except Exception:
+            self.add("Archive corrompue ou malformée", 25, where)
+
+    def decode(self, data, where, depth):
+        """Désobfuscation récursive : UTF-16, base64, hexadécimal, URL, concaténations."""
+        wide = b"\n".join(m[0][::2] for m in WIDE.finditer(data))
+        self.child(wide, where + " > utf-16", depth)
+        for i, m in enumerate(B64.finditer(data)):
+            if i >= 300:
+                break
+            s = m[0].rstrip(b"=")
+            try:
+                out = base64.b64decode(s + b"=" * (-len(s) % 4), validate=True)
+            except (binascii.Error, ValueError):
+                continue
+            printable = sum(32 <= c < 127 or c in (0, 9, 10, 13) for c in out)
+            if printable > 0.85 * len(out) or kind(out) != "inconnu" or out[:2] in (b"\x1f\x8b", b"x\x9c"):
+                if out[:1] == b"x":
+                    out = inflate(out) or out
+                self.child(out, where + " > base64", depth)
+        for i, m in enumerate(HEX.finditer(data)):
+            if i >= 100:
+                break
+            h = re.sub(rb"\\x|0x|[, ]", b"", m[0])
+            self.child(binascii.unhexlify(h[:len(h) // 2 * 2]), where + " > hex", depth)
+        if len(re.findall(rb"%[0-9a-fA-F]{2}", data[:100000])) > 5:
+            self.child(unquote_to_bytes(data), where + " > url", depth)
+        joined = re.sub(rb"""(['"])\s*[+.]\s*\1""", b"", data)
+        if joined != data:
+            self.child(joined, where + " > concaténation", depth)
+
+
+def analyse(path):
+    s = Scanner()
+    with open(path, "rb") as f:
+        data = f.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        s.add("Fichier trop gros : analyse partielle", 30, path)
+        data = data[:MAX_FILE]
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    real = kind(data)
+    if ext in EXPECTED and data and real not in EXPECTED[ext]:
+        danger = real in ("exe", "elf", "dex")
+        s.add("Extension trompeuse", 70 if danger else 25, path, f".{ext} mais contenu {real}".encode())
+    s.scan(data, os.path.basename(path))
+    found = sorted(s.findings.values(), key=lambda x: -x["score"])
+    # Score : indice le plus fort + 25 % des autres, plafonné à 100
+    score = min(100, int(found[0]["score"] + 0.25 * sum(x["score"] for x in found[1:]))) if found else 0
+    verdict = "MALVEILLANT PROBABLE" if score >= 75 else "SUSPECT" if score >= 35 else "RIEN DÉTECTÉ"
+    return {"fichier": path, "type": real, "score": score, "verdict": verdict, "alertes": found}
+
+
+def files(target):
+    if os.path.isfile(target):
+        yield target
+    for root, _, names in os.walk(target):
+        for n in names:
+            p = os.path.join(root, n)
+            if os.path.isfile(p) and not os.path.islink(p):
+                yield p
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--json"]
+    if len(args) != 1 or not os.path.exists(args[0]):
+        sys.exit(__doc__)
+    results = []
+    for path in files(args[0]):
+        try:
+            results.append(analyse(path))
+        except Exception as e:
+            results.append({"fichier": path, "type": "?", "score": 0,
+                            "verdict": f"ERREUR : {e}", "alertes": []})
+    if "--json" in sys.argv:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+    else:
+        for r in results:
+            print(f"\n[{r['verdict']}] {r['score']}/100  {r['fichier']!r}  ({r['type']})")
+            for a in r["alertes"]:
+                print(f"   - {a['regle']} (+{a['score']}) dans {a['ou']}\n     {a['preuve']}")
+    sys.exit(1 if any(r["score"] >= 35 or r["verdict"].startswith("ERREUR") for r in results) else 0)
+
+
+if __name__ == "__main__":
+    main()
