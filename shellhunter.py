@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """ShellHunter : détection statique de payloads, reverse shells, shellcodes et scripts malveillants.
 Auteur : Fabrice Faniry RANDT
-Version : 2.4 (AST Python, Analyse multi-langages complète, PE/ELF, suivi par étapes temps réel)
+Version : 2.5 (PE imports, SHA-256, AST Python, Analyse multi-langages complète, PE/ELF, suivi par étapes temps réel)
 Bibliothèque standard uniquement. Les fichiers analysés ne sont jamais exécutés.
-Usage : python shellhunter.py <fichier|dossier> [--json] [-v] [--log=scan.log] [--no-color]
+Usage : python shellhunter.py <fichier|dossier> [--json] [--hashes=liste.txt] [-v] [--log=scan.log] [--no-color]
   -h, --help      affiche cette aide
   --no-color      désactive les couleurs
+  --hashes=FICHIER liste d'empreintes SHA-256 de malwares connus
   -v              affiche les étapes détaillées (sur stderr)
   --log=FICHIER   enregistre le journal détaillé dans un fichier
 """
@@ -13,6 +14,7 @@ import ast
 import base64
 import binascii
 import codecs
+import hashlib
 import io
 import json
 import logging
@@ -180,14 +182,6 @@ ELF_DANGEROUS_SYMBOLS = {
 }
 
 PACKER_SECTIONS = (b"UPX", b".vmp", b".aspack", b".adata", b".nsp", b".enigma", b".themida", b".mpress")
-
-BENIGN_INDICATORS = re.compile(
-    rb"(Copyright \(c\)|MIT License|Apache License|GNU General Public License|"
-    rb"Microsoft Corporation|Apple Inc\.|Google LLC|Canonical Ltd|"
-    rb"VS_VERSION_INFO|StringFileInfo|@echo off\s+setlocal|#!/usr/bin/env pytest|"
-    rb"unittest\.TestCase|setuptools\.setup)",
-    re.I
-)
 
 DOUBLE_EXT_RX = re.compile(
     r"\.(pdf|jpg|jpeg|png|gif|docx?|xlsx?|pptx?|txt)\.(exe|bat|cmd|vbs|ps1|js|scr|apk|sh|elf|com|pif|hta|jar)$",
@@ -508,6 +502,79 @@ class AnalyseurAST:
             yield "AST : reverse shell (socket + dup2 + exécution)", 90, None
 
 
+def pe_imports(data):
+    """Fonctions importées (tables normale et différée).
+    None : en-tête PE invalide. (noms, False) : table illisible ou tronquée."""
+    try:
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        if data[pe:pe + 4] != b"PE\x00\x00":
+            return None
+        nb_sections = struct.unpack_from("<H", data, pe + 6)[0]
+        taille_opt = struct.unpack_from("<H", data, pe + 20)[0]
+        opt = pe + 24
+        magic = struct.unpack_from("<H", data, opt)[0]
+        if magic not in (0x10B, 0x20B) or not 0 < nb_sections <= 96:
+            return None
+        pe64 = magic == 0x20B
+        base = struct.unpack_from("<Q" if pe64 else "<I", data, opt + (24 if pe64 else 28))[0]
+        rep_dir = opt + (112 if pe64 else 96)
+        nb_dir = struct.unpack_from("<I", data, rep_dir - 4)[0]
+        sections = [struct.unpack_from("<IIII", data, opt + taille_opt + i * 40 + 8)
+                    for i in range(nb_sections)]
+    except struct.error:
+        return None
+
+    def offset(rva):
+        for vsize, vaddr, rsize, rptr in sections:
+            if vaddr <= rva < vaddr + max(vsize, rsize):
+                return rptr + rva - vaddr if rva - vaddr < rsize else None
+        return rva if rva < min((s[1] for s in sections), default=0) else None
+
+    noms, complet = set(), True
+    pas, ordinal, fmt = (8, 1 << 63, "<Q") if pe64 else (4, 1 << 31, "<I")
+    restant = 20000  # borne globale contre les tables piégées
+
+    for index, taille in ((1, 20), (13, 32)):
+        if index >= nb_dir:
+            continue
+        try:
+            table = struct.unpack_from("<I", data, rep_dir + index * 8)[0]
+            if not table:
+                continue
+            pos = offset(table)
+            for i in range(512):
+                champs = struct.unpack_from("<5I" if index == 1 else "<8I", data, pos + i * taille)
+                if index == 1:
+                    nom_dll, thunks, ajust = champs[3], champs[0] or champs[4], 0
+                else:
+                    nom_dll, thunks = champs[1], champs[4]
+                    ajust = 0 if champs[0] & 1 else base  # ancien format : adresses absolues
+                    if thunks:
+                        thunks -= ajust
+                if not nom_dll or not thunks:
+                    break
+                t = offset(thunks)
+                while restant > 0:
+                    v = struct.unpack_from(fmt, data, t)[0]
+                    if not v:
+                        break
+                    restant -= 1
+                    t += pas
+                    if v & ordinal:
+                        continue
+                    n = offset(v - ajust)
+                    fin = data.find(b"\x00", n + 2, n + 258)
+                    if fin < 0:
+                        complet = False
+                        continue
+                    noms.add(data[n + 2:fin])
+                if restant <= 0:
+                    return noms, False
+        except (struct.error, TypeError):
+            complet = False
+    return noms, complet
+
+
 class StepTracker:
     """Affiche l'avancement de chaque étape du scan avec validation ✔ (vert) ou ✖ (rouge)."""
 
@@ -563,11 +630,25 @@ class StepTracker:
         print(f"\r{line:<95}", end="", file=sys.stderr, flush=True)
 
 
+def charger_empreintes(chemin):
+    """Une empreinte par ligne, suivie ou non d'un nom. Les lignes '#' sont ignorées."""
+    empreintes = {}
+    with open(chemin, encoding="utf-8-sig", errors="replace") as f:
+        for ligne in f:
+            if ligne.lstrip().startswith("#"):
+                continue
+            m = re.search(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])", ligne)
+            if m:
+                nom = (ligne[:m.start()] + ligne[m.end():]).strip(" \t\r\n,;*\"")
+                empreintes[m[0].lower()] = nom[:80]
+    return empreintes
+
+
 class Scanner:
-    def __init__(self, tracker=None):
+    def __init__(self, tracker=None, hashes=None):
+        self.hashes = hashes or {}
         self.findings, self.seen = {}, set()
         self.budget, self.items = BUDGET, 0
-        self.benign_score = 0
         self.tracker = tracker
 
     def alerts_count(self):
@@ -612,17 +693,16 @@ class Scanner:
         epure = sans_commentaires(texte)
         return data if epure is None else epure
 
+    def check_hash(self, empreinte, where):
+        if empreinte in self.hashes:
+            self.add("Empreinte SHA-256 d'un malware connu", 100, where,
+                     f"{empreinte} {self.hashes[empreinte]}".strip().encode("latin-1", "replace"))
+
     def child(self, data, where, depth):
         if len(data) < 8 or self.budget <= 0:
             return
         self.budget -= len(data)
         self.scan_layer(data, where, depth + 1, root=False)
-
-    def detect_benign_context(self, data):
-        """Repère les marqueurs de fichiers légitimes (licences, éditeurs connus, métadonnées)."""
-        matches = BENIGN_INDICATORS.findall(data[:200000])
-        if matches:
-            self.benign_score = min(25, len(set(m.lower() for m in matches)) * 8)
 
     def scan(self, data, where, ext=""):
         self.scan_layer(data, where, depth=0, root=True, ext=ext)
@@ -639,8 +719,8 @@ class Scanner:
         k = kind(data, ext if root else "")
         log(f"Couche {self.items} : {where} ({k}, {len(data)} octets)", depth)
 
-        if root:
-            self.detect_benign_context(data)
+        if self.hashes:
+            self.check_hash(hashlib.sha256(data).hexdigest(), where)
 
         data = self.analyze_python(data, where, ext if root else "")
 
@@ -654,6 +734,8 @@ class Scanner:
                 self.tracker.update(idx * 100 // total_rules)
             if name.startswith("PDF") and b"%PDF" not in data[:1024] and "pdf" not in where.lower():
                 continue
+            if name == "API d'injection Windows (texte)" and k == "exe" and pe_imports(data) is not None:
+                continue  # remplacée par la lecture de la table d'imports
             if name == "Java/Android : exécution de shell" and k == "elf":
                 continue
             m = rx.search(data)
@@ -749,26 +831,33 @@ class Scanner:
 
                 if raw_size > 2048 and raw_ptr + raw_size <= len(data):
                     sec_ent = entropy(data[raw_ptr:raw_ptr + raw_size])
-                    if sec_ent > 7.5 and not self.benign_score:
+                    if sec_ent > 7.5:
                         self.add("PE : section à très haute entropie (chiffrement/packing)", 40, where,
                                  f"{raw_name.decode('latin-1', 'replace')} (H={sec_ent:.2f})".encode())
 
             if packed_sections:
                 self.add("PE : signature de packer détectée", 40, where, ", ".join(packed_sections).encode())
             if rwx_sections:
-                score = 30 if self.benign_score else 55
-                self.add("PE : section mémoire à la fois inscriptible et exécutable (RWX)", score, where,
+                self.add("PE : section mémoire à la fois inscriptible et exécutable (RWX)", 55, where,
                          ", ".join(rwx_sections).encode())
 
-            found_apis = []
-            api_score = 0
-            for api, pts in PE_DANGEROUS_IMPORTS.items():
-                if api in data:
-                    found_apis.append(api.decode())
-                    api_score += pts
-            if len(found_apis) >= 2 and api_score >= 45:
-                self.add("PE : combinaison d'APIs d'injection/évasion suspecte", min(80, api_score), where,
-                         ", ".join(found_apis[:6]).encode())
+            imports = pe_imports(data)
+            if imports is None:
+                return
+            noms, complet = imports
+            if not complet:
+                self.add("PE : table d'imports illisible ou anormale", 40, where)
+            importees = [a for a in PE_DANGEROUS_IMPORTS if a in noms]
+            points = sum(PE_DANGEROUS_IMPORTS[a] for a in importees)
+            if len(importees) >= 2 and points >= 45:
+                self.add("PE : combinaison d'APIs d'injection/évasion importées", min(80, points), where,
+                         b", ".join(importees[:6]))
+            # Noms présents mais non importés, avec de quoi les résoudre à l'exécution.
+            cachees = [a for a in PE_DANGEROUS_IMPORTS if a not in noms and a in data]
+            if (b"GetProcAddress" in noms and len(cachees) >= 2
+                    and sum(PE_DANGEROUS_IMPORTS[a] for a in cachees) >= 45):
+                self.add("PE : APIs sensibles peut-être résolues à l'exécution", 45, where,
+                         b", ".join(cachees[:6]))
         except struct.error:
             pass
 
@@ -909,10 +998,7 @@ class Scanner:
             self.child(inflate(data, 31), where + " > gzip", depth)
 
         if k in ("exe", "elf") and len(data) > 4096 and entropy(data) > 7.2:
-            if self.benign_score >= 16:
-                self.add("Binaire compressé avec métadonnées éditeur (installeur probable)", 20, where)
-            else:
-                self.add("Binaire compressé/chiffré sans métadonnées (packer probable)", 40, where)
+            self.add("Binaire compressé/chiffré (packer ou installeur)", 40, where)
 
     def unzip(self, data, where, depth, track=False):
         try:
@@ -1030,7 +1116,7 @@ class Scanner:
             self.child(joined, where + " > concaténation", depth)
 
 
-def compute_final_score(findings, benign_score):
+def compute_final_score(findings):
     """Calcule un score pondéré en limitant l'accumulation de faibles indices sur fichiers sains."""
     if not findings:
         return 0
@@ -1041,22 +1127,25 @@ def compute_final_score(findings, benign_score):
     extra = 0.25 * sum(x["score"] for x in findings[1:])
     raw_score = base + extra
 
-    if not strong and weak:
-        raw_score = max(0, raw_score - benign_score)
-        if len(weak) == 1 and weak[0]["score"] < 35:
+    if not strong and len(weak) == 1 and weak[0]["score"] < 35:
             raw_score = min(30, raw_score)
 
     return min(100, int(round(raw_score)))
 
 
-def analyse(path, show_steps=False):
+def analyse(path, show_steps=False, hashes=None):
     tracker = StepTracker(enabled=show_steps, total_steps=5)
-    s = Scanner(tracker=tracker)
+    s = Scanner(tracker=tracker, hashes=hashes)
     start = time.perf_counter()
     log(f"=== Début : {path}")
     try:
         with open(path, "rb") as f:
             data = f.read(MAX_FILE + 1)
+            # Empreinte du fichier entier, même au-delà de MAX_FILE.
+            condense = hashlib.sha256(data)
+            for bloc in iter(lambda: f.read(1024 * 1024), b""):
+                condense.update(bloc)
+        s.check_hash(condense.hexdigest(), path)
         if len(data) > MAX_FILE:
             s.add("Fichier trop gros : analyse partielle", 30, path)
             data = data[:MAX_FILE]
@@ -1080,11 +1169,11 @@ def analyse(path, show_steps=False):
 
         s.scan(data, basename, ext=ext)
         found = sorted(s.findings.values(), key=lambda x: -x["score"])
-        score = compute_final_score(found, s.benign_score)
+        score = compute_final_score(found)
         verdict = "MALVEILLANT PROBABLE" if score >= 75 else "SUSPECT" if score >= 35 else "RIEN DÉTECTÉ"
-        log(f"=== Fin : {verdict} {score}/100 (atténuation bénigne={s.benign_score}), {s.items} couche(s), "
+        log(f"=== Fin : {verdict} {score}/100 , {s.items} couche(s), "
             f"{time.perf_counter() - start:.3f} s")
-        return {"fichier": path, "type": real, "score": score, "verdict": verdict, "alertes": found}
+        return {"fichier": path, "sha256": condense.hexdigest(), "type": real, "score": score, "verdict": verdict, "alertes": found}
     except Exception:
         tracker.abort()
         raise
@@ -1101,7 +1190,7 @@ def files(target):
 
 
 AUTEUR = "Fabrice Faniry RANDT"
-VERSION = "2.4"
+VERSION = "2.5"
 COULEUR = False
 TEINTES = {"rouge": "91", "vert": "92", "jaune": "93", "cyan": "96", "gris": "90", "gras": "1"}
 
@@ -1162,8 +1251,9 @@ def main():
     if "-h" in opts or "--help" in opts:
         print(__doc__)
         return
+    liste_hash = next((a[9:] for a in opts if a.startswith("--hashes=")), None)
     logfile = next((a[6:] for a in opts if a.startswith("--log=")), None)
-    args = [a for a in opts if a not in ("--json", "-v", "--no-color") and not a.startswith("--log=")]
+    args = [a for a in opts if a not in ("--json", "-v", "--no-color") and not a.startswith(("--log=", "--hashes="))]
     en_json = "--json" in opts
     COULEUR = (sys.stdout.isatty() and not en_json and "--no-color" not in opts
                and "NO_COLOR" not in os.environ)
@@ -1185,6 +1275,14 @@ def main():
     if logfile and os.path.commonpath([target, os.path.realpath(logfile)]) == target:
         sys.exit("Placez le fichier journal hors de la cible analysée.")
     setup_log("-v" in opts, logfile)
+    hashes = {}
+    if liste_hash is not None:
+        try:
+            hashes = charger_empreintes(liste_hash)
+        except OSError as e:
+            sys.exit(f"Liste d'empreintes illisible : {e}")
+        if not hashes:
+            sys.exit("Aucune empreinte SHA-256 trouvée dans la liste.")
 
     results, debut = [], time.perf_counter()
     liste = list(files(args[0]))
@@ -1194,7 +1292,7 @@ def main():
             if show_steps:
                 print(f"\n{c(f'[{i}/{len(liste)}]', 'cyan', 'gras')} Analyse de {c(propre(os.path.basename(path)), 'gras')}")
             try:
-                r = analyse(path, show_steps=show_steps)
+                r = analyse(path, show_steps=show_steps, hashes=hashes)
             except Exception as e:
                 log(f"Erreur sur {path} : {e}", level=logging.ERROR)
                 r = {"fichier": path, "type": "?", "score": 0,
