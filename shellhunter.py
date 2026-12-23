@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ShellHunter : détection statique de payloads, reverse shells et shellcodes.
 Auteur : Fabrice Faniry RANDT
-Version : 2.1 (Analyse PE/ELF native, entropie locale, réduction des faux positifs, progression %)
+Version : 2.1 (Analyse PE/ELF native, entropie locale, progression par étapes)
 Bibliothèque standard uniquement. Les fichiers analysés ne sont jamais exécutés.
 Usage : python shellhunter.py <fichier|dossier> [--json] [-v] [--log=scan.log] [--no-color]
   -h, --help      affiche cette aide
@@ -162,10 +162,8 @@ ELF_DANGEROUS_SYMBOLS = {
     b"LD_PRELOAD": 25,
 }
 
-# Packers connus dans les noms de sections PE
 PACKER_SECTIONS = (b"UPX", b".vmp", b".aspack", b".adata", b".nsp", b".enigma", b".themida", b".mpress")
 
-# Indices d'un fichier légitime (réduction des faux positifs)
 BENIGN_INDICATORS = re.compile(
     rb"(Copyright \(c\)|MIT License|Apache License|GNU General Public License|"
     rb"Microsoft Corporation|Apple Inc\.|Google LLC|Canonical Ltd|"
@@ -224,29 +222,83 @@ def delta_xor(data, size):
     return (int.from_bytes(data[:n], "big") ^ int.from_bytes(data[size:], "big")).to_bytes(n, "big")
 
 
+AUTEUR = "Fabrice Faniry RANDT"
+VERSION = "2.1"
+COULEUR = False
+TEINTES = {"rouge": "91", "vert": "92", "jaune": "93", "cyan": "96", "gris": "90", "gras": "1"}
+
+
+def c(texte, *styles):
+    if not COULEUR:
+        return str(texte)
+    return f"\033[{';'.join(TEINTES[s] for s in styles)}m{texte}\033[0m"
+
+
+def teinte(score):
+    return "rouge" if score >= 75 else "jaune" if score >= 35 else "vert"
+
+
+class StepProgress:
+    """Affiche chaque étape du scan avec son pourcentage en direct, puis valide la ligne
+    en vert (✔) si aucune alerte n'est détectée sur cette étape, ou en rouge (✖) sinon."""
+
+    def __init__(self, enabled=False):
+        self.enabled = enabled
+        self._last_draw = 0.0
+        self._current_label = ""
+        self._current_pct = 0
+        self._current_hits = 0
+
+    def start_step(self, label):
+        if not self.enabled:
+            return
+        self._current_label = propre(label)[:42]
+        self._current_pct = 0
+        self._current_hits = 0
+        self._last_draw = 0.0
+        self._draw(0, force=True)
+
+    def update(self, pct, hits=0):
+        if not self.enabled or not self._current_label:
+            return
+        self._current_pct = max(self._current_pct, min(100, int(pct)))
+        self._current_hits = hits
+        self._draw(self._current_pct, force=False)
+
+    def _draw(self, pct, force=False):
+        now = time.perf_counter()
+        if not force and (now - self._last_draw) < 0.06:
+            return
+        self._last_draw = now
+        bar_len = 14
+        filled = round(pct * bar_len / 100)
+        bar = c("━" * filled, "cyan") + c("─" * (bar_len - filled), "gris")
+        line = f"  {c('↻', 'cyan')} {self._current_label:<42} [{bar}] {pct:>3}%"
+        print(f"\r{line:<92}", end="", file=sys.stderr, flush=True)
+
+    def finish_step(self, hits):
+        if not self.enabled or not self._current_label:
+            return
+        bar_len = 14
+        if hits > 0:
+            icone = c("✖", "rouge", "gras")
+            bar = c("━" * bar_len, "rouge")
+            etat = c(f"100% ({hits} alerte{'s' if hits > 1 else ''})", "rouge", "gras")
+        else:
+            icone = c("✔", "vert", "gras")
+            bar = c("━" * bar_len, "vert")
+            etat = c("100% (OK)", "vert")
+        line = f"  {icone} {self._current_label:<42} [{bar}] {etat}"
+        print(f"\r{line:<96}", file=sys.stderr, flush=True)
+        self._current_label = ""
+
+
 class Scanner:
-    def __init__(self, progress_cb=None):
+    def __init__(self, progress=None):
         self.findings, self.seen = {}, set()
         self.budget, self.items = BUDGET, 0
         self.benign_score = 0
-        self.progress_cb = progress_cb
-        self._last_tick = 0.0
-        self._work_done = 0
-        self._work_total = 1
-
-    def tick(self, step=1, pct_override=None):
-        """Met à jour la progression en pourcentage en temps réel."""
-        if not self.progress_cb:
-            return
-        self._work_done += step
-        now = time.perf_counter()
-        if now - self._last_tick >= 0.08 or pct_override is not None:
-            self._last_tick = now
-            if pct_override is not None:
-                pct = pct_override
-            else:
-                pct = min(99, int(self._work_done * 100 / max(1, self._work_total)))
-            self.progress_cb(pct)
+        self.progress = progress
 
     def add(self, name, score, where, proof=b""):
         if name not in self.findings:
@@ -268,6 +320,16 @@ class Scanner:
         if matches:
             self.benign_score = min(25, len(set(m.lower() for m in matches)) * 8)
 
+    def _run_step(self, label, fn, *args):
+        """Exécute une étape principale (depth == 0) avec suivi visuel et bilan ✔/✖."""
+        if self.progress:
+            self.progress.start_step(label)
+        before = len(self.findings)
+        fn(*args)
+        hits = len(self.findings) - before
+        if self.progress:
+            self.progress.finish_step(hits)
+
     def scan(self, data, where, depth=0):
         key = hash(data)
         if key in self.seen:
@@ -282,17 +344,34 @@ class Scanner:
 
         if depth == 0:
             self.detect_benign_context(data)
-            self._work_total = len(RULES) + len(SHELLCODE) + 8
-            self._work_done = 0
-            self.tick(0, pct_override=2)
-        else:
-            # Fait progresser légèrement sur les couches internes (ex. entrées APK/ZIP)
-            self._work_total += 1
-            self.tick(1)
+            self._run_step("1/6 Signatures payloads & reverse shells", self._step_rules, data, where, k, True)
+            self._run_step("2/6 Motifs binaires & shellcodes", self._step_shellcode, data, where, k, True)
+            if k in ("exe", "elf"):
+                self._run_step(f"3/6 En-têtes & sections binaires ({k.upper()})", self._step_headers, data, where, k, True)
+            else:
+                self._run_step("3/6 Analyse structurelle (archives/PDF/images)", self.structure, data, where, depth, k, True)
+            self._run_step("4/6 Entropie locale (blocs chiffrés)", self.check_local_entropy, data, where, k, True)
+            self._run_step("5/6 Déchiffrement XOR (clés 1 à 4 octets)", self.xor, data, where, depth, True)
+            self._run_step("6/6 Désobfuscation récursive (B64/Hex/UTF-16)", self.decode, data, where, depth, k, True)
+            return
 
-        for name, score, rx in RULES:
-            if depth == 0:
-                self.tick(1)
+        # Couches récursives internes (depth > 0)
+        self._step_rules(data, where, k, False)
+        self._step_shellcode(data, where, k, False)
+        if k in ("exe", "elf"):
+            self._step_headers(data, where, k, False)
+        if " > xor " not in where:
+            self.xor(data, where, depth, False)
+        self.check_local_entropy(data, where, k, False)
+        self.structure(data, where, depth, k, False)
+        self.decode(data, where, depth, k, False)
+
+    def _step_rules(self, data, where, k, track=False):
+        before = len(self.findings)
+        total = len(RULES)
+        for idx, (name, score, rx) in enumerate(RULES, 1):
+            if track and self.progress:
+                self.progress.update(idx * 100 / total, len(self.findings) - before)
             if name.startswith("PDF") and b"%PDF" not in data[:1024] and "pdf" not in where.lower():
                 continue
             if name == "Java/Android : exécution de shell" and k == "elf":
@@ -301,43 +380,29 @@ class Scanner:
             if m:
                 self.add(name, score, where, m.group(0))
 
-        for name, score, rx in SHELLCODE:
-            if depth == 0:
-                self.tick(1)
+    def _step_shellcode(self, data, where, k, track=False):
+        before = len(self.findings)
+        total = len(SHELLCODE)
+        for idx, (name, score, rx) in enumerate(SHELLCODE, 1):
+            if track and self.progress:
+                self.progress.update(idx * 100 / total, len(self.findings) - before)
             if k in ("exe", "elf") and score <= 25 and len(data) > 65536:
                 continue
             m = rx.search(data)
             if m:
                 self.add(name, score, where, m.group(0).hex(" ").encode())
 
+    def _step_headers(self, data, where, k, track=False):
         if k == "exe":
-            self.analyze_pe(data, where)
+            self.analyze_pe(data, where, track)
         elif k == "elf":
-            self.analyze_elf(data, where)
-        if depth == 0:
-            self.tick(2)
+            self.analyze_elf(data, where, track)
 
-        if " > xor " not in where:
-            self.xor(data, where, depth)
-        if depth == 0:
-            self.tick(2)
-
-        self.check_local_entropy(data, where, k)
-        if depth == 0:
-            self.tick(1)
-
-        self.structure(data, where, depth, k)
-        if depth == 0:
-            self.tick(2)
-
-        self.decode(data, where, depth, k)
-        if depth == 0:
-            self.tick(0, pct_override=100)
-
-    def analyze_pe(self, data, where):
+    def analyze_pe(self, data, where, track=False):
         """Analyse statique native des en-têtes PE (sections anormales, RWX, imports)."""
         if len(data) < 64:
             return
+        before = len(self.findings)
         try:
             e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
             if e_lfanew + 24 > len(data) or data[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
@@ -353,6 +418,8 @@ class Scanner:
             rwx_sections = []
             packed_sections = []
             for i in range(num_sections):
+                if track and self.progress:
+                    self.progress.update((i + 1) * 70 / num_sections, len(self.findings) - before)
                 off = sec_offset + i * 40
                 raw_name = data[off:off + 8].rstrip(b"\x00")
                 virt_size, _, raw_size, raw_ptr, _, _, _, _, sec_chars = struct.unpack_from(
@@ -384,7 +451,9 @@ class Scanner:
 
             found_apis = []
             api_score = 0
-            for api, pts in PE_DANGEROUS_IMPORTS.items():
+            for idx, (api, pts) in enumerate(PE_DANGEROUS_IMPORTS.items(), 1):
+                if track and self.progress:
+                    self.progress.update(70 + idx * 30 / len(PE_DANGEROUS_IMPORTS), len(self.findings) - before)
                 if api in data:
                     found_apis.append(api.decode())
                     api_score += pts
@@ -394,10 +463,11 @@ class Scanner:
         except struct.error:
             pass
 
-    def analyze_elf(self, data, where):
+    def analyze_elf(self, data, where, track=False):
         """Analyse statique native des en-têtes ELF (segments RWX, sections stripées, symboles)."""
         if len(data) < 52:
             return
+        before = len(self.findings)
         try:
             ei_class = data[4]
             ei_data = data[5]
@@ -420,6 +490,8 @@ class Scanner:
             rwx_segments = 0
             if e_phoff > 0 and 0 < e_phnum < 64:
                 for i in range(e_phnum):
+                    if track and self.progress:
+                        self.progress.update((i + 1) * 70 / e_phnum, len(self.findings) - before)
                     off = e_phoff + i * e_phentsize
                     if off + e_phentsize > len(data):
                         break
@@ -437,7 +509,9 @@ class Scanner:
 
             found_syms = []
             sym_score = 0
-            for sym, pts in ELF_DANGEROUS_SYMBOLS.items():
+            for idx, (sym, pts) in enumerate(ELF_DANGEROUS_SYMBOLS.items(), 1):
+                if track and self.progress:
+                    self.progress.update(70 + idx * 30 / len(ELF_DANGEROUS_SYMBOLS), len(self.findings) - before)
                 if sym in data:
                     found_syms.append(sym.decode())
                     sym_score += pts
@@ -447,28 +521,40 @@ class Scanner:
         except struct.error:
             pass
 
-    def check_local_entropy(self, data, where, k, window=512, step=256):
+    def check_local_entropy(self, data, where, k, track=False, window=512, step=256):
         """Repère un bloc chiffré/compressé isolé au milieu d'un fichier sain."""
         if len(data) < window * 2 or k in ("zip", "png", "jpg", "gif"):
+            if track and self.progress:
+                self.progress.update(100, 0)
             return
+        before = len(self.findings)
         high_blocks = 0
         total_blocks = 0
-        for i in range(0, len(data) - window, step):
+        limit = len(data) - window
+        for i in range(0, limit, step):
             total_blocks += 1
+            if track and self.progress and (total_blocks & 63) == 0:
+                self.progress.update(i * 100 / max(1, limit), len(self.findings) - before)
             if entropy(data[i:i + window]) > 7.65:
                 high_blocks += 1
         if 1 <= high_blocks <= max(12, int(total_blocks * 0.15)):
             self.add("Bloc isolé à très haute entropie (payload chiffré suspect)", 45, where,
                      f"{high_blocks}/{total_blocks} blocs > 7.65".encode())
 
-    def xor(self, data, where, depth):
+    def xor(self, data, where, depth, track=False):
         """XOR à clé de 1 à 4 octets via invariant différentiel delta_xor."""
+        before = len(self.findings)
         found = set()
         for size in range(1, 5):
+            if track and self.progress:
+                self.progress.update((size - 1) * 25, len(self.findings) - before)
             if len(data) <= size:
                 return
             delta = delta_xor(data, size)
-            for mark in MARKERS:
+            for m_idx, mark in enumerate(MARKERS):
+                if track and self.progress:
+                    pct = (size - 1) * 25 + (m_idx + 1) * 25 / len(MARKERS)
+                    self.progress.update(pct, len(self.findings) - before)
                 if len(mark) < size + 5:
                     continue
                 pos = delta.find(delta_xor(mark, size))
@@ -488,7 +574,10 @@ class Scanner:
                 plain = (int.from_bytes(plain, "big") ^ int.from_bytes(stream, "big")).to_bytes(len(plain), "big")
                 self.child(plain, f"{where} > xor 0x{key.hex()}", depth)
 
-    def structure(self, data, where, depth, k):
+    def structure(self, data, where, depth, k, track=False):
+        before = len(self.findings)
+        if track and self.progress:
+            self.progress.update(15, 0)
         if data.startswith(IMAGES):
             if k == "png":
                 p = data.find(b"IEND")
@@ -509,13 +598,16 @@ class Scanner:
                 self.add("Code script dans une image", 70, where)
 
         if zipfile.is_zipfile(io.BytesIO(data)):
-            self.unzip(data, where, depth)
+            self.unzip(data, where, depth, track, before)
 
         if k == "pdf":
             clean = re.sub(rb"#([0-9a-fA-F]{2})", lambda m: bytes([int(m[1], 16)]), data)
             if clean != data:
                 self.child(clean, where + " > noms PDF décodés", depth)
-            for i, m in enumerate(re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S)):
+            streams = list(re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S))
+            for i, m in enumerate(streams):
+                if track and self.progress:
+                    self.progress.update(25 + (i + 1) * 70 / max(1, len(streams)), len(self.findings) - before)
                 self.child(inflate(m[1]), f"{where} > flux PDF {i}", depth)
 
         if data.startswith(b"\x1f\x8b"):
@@ -527,15 +619,14 @@ class Scanner:
             else:
                 self.add("Binaire compressé/chiffré sans métadonnées (packer probable)", 40, where)
 
-    def unzip(self, data, where, depth):
+    def unzip(self, data, where, depth, track=False, before=0):
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as z:
                 entries = z.infolist()[:MAX_ITEMS]
-                if depth == 0 and entries:
-                    self._work_total += len(entries)
-                for info in entries:
-                    if depth == 0:
-                        self.tick(1)
+                total_e = max(1, len(entries))
+                for idx, info in enumerate(entries, 1):
+                    if track and self.progress:
+                        self.progress.update(20 + idx * 80 / total_e, len(self.findings) - before)
                     if info.is_dir():
                         continue
                     if info.filename.lower().endswith("vbaproject.bin"):
@@ -556,14 +647,18 @@ class Scanner:
         except Exception:
             self.add("Archive corrompue ou malformée", 25, where)
 
-    def decode(self, data, where, depth, k):
+    def decode(self, data, where, depth, k, track=False):
         """Désobfuscation récursive : UTF-16, base64, hex, URL, chr(), inversion, ROT13."""
+        before = len(self.findings)
+        if track and self.progress:
+            self.progress.update(10, 0)
         wide = b"\n".join(m[0][::2] for m in WIDE.finditer(data))
         self.child(wide, where + " > utf-16", depth)
 
-        for i, m in enumerate(B64.finditer(data)):
-            if i >= 300:
-                break
+        b64_matches = list(B64.finditer(data))[:300]
+        for i, m in enumerate(b64_matches):
+            if track and self.progress and (i & 15) == 0:
+                self.progress.update(15 + (i + 1) * 45 / max(1, len(b64_matches)), len(self.findings) - before)
             s = m[0].rstrip(b"=")
             try:
                 out = base64.b64decode(s + b"=" * (-len(s) % 4), validate=True)
@@ -575,6 +670,8 @@ class Scanner:
                     out = inflate(out) or out
                 self.child(out, where + " > base64", depth)
 
+        if track and self.progress:
+            self.progress.update(65, len(self.findings) - before)
         for i, m in enumerate(HEX.finditer(data)):
             if i >= 100:
                 break
@@ -584,6 +681,8 @@ class Scanner:
         if len(re.findall(rb"%[0-9a-fA-F]{2}", data[:100000])) > 5:
             self.child(unquote_to_bytes(data), where + " > url", depth)
 
+        if track and self.progress:
+            self.progress.update(80, len(self.findings) - before)
         chrs = re.findall(rb"(?:chr|fromCharCode)\s*\(\s*((?:\d{2,3}\s*,\s*)*\d{2,3})\s*\)", data)
         for seq in chrs[:50]:
             try:
@@ -593,6 +692,8 @@ class Scanner:
             except ValueError:
                 pass
 
+        if track and self.progress:
+            self.progress.update(90, len(self.findings) - before)
         if len(data) <= MAX_UNPACK and " > inversé" not in where:
             rev = data[::-1]
             if any(m in rev for m in MARKERS):
@@ -632,12 +733,11 @@ def compute_final_score(findings, benign_score):
     return min(100, int(round(raw_score)))
 
 
-def analyse(path, progress_cb=None):
-    s = Scanner(progress_cb=progress_cb)
+def analyse(path, show_steps=False):
+    progress = StepProgress(enabled=show_steps)
+    s = Scanner(progress=progress)
     start = time.perf_counter()
     log(f"=== Début : {path}")
-    if progress_cb:
-        progress_cb(0)
     with open(path, "rb") as f:
         data = f.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
@@ -649,16 +749,19 @@ def analyse(path, progress_cb=None):
     real = kind(data)
     log(f"Lu : {len(data)} octets, type={real}, entropie={entropy(data):.2f}")
 
+    if show_steps:
+        progress.start_step("0/6 Vérification nom & type de fichier")
+    before_meta = len(s.findings)
     if DOUBLE_EXT_RX.search(basename):
         s.add("Double extension trompeuse détectée", 80, path, basename.encode("utf-8", "replace"))
 
     if ext in EXPECTED and data and real not in EXPECTED[ext]:
         danger = real in ("exe", "elf", "dex")
         s.add("Extension trompeuse", 70 if danger else 25, path, f".{ext} mais contenu {real}".encode())
+    if show_steps:
+        progress.finish_step(len(s.findings) - before_meta)
 
     s.scan(data, basename)
-    if progress_cb:
-        progress_cb(100)
     found = sorted(s.findings.values(), key=lambda x: -x["score"])
     score = compute_final_score(found, s.benign_score)
     verdict = "MALVEILLANT PROBABLE" if score >= 75 else "SUSPECT" if score >= 35 else "RIEN DÉTECTÉ"
@@ -677,22 +780,6 @@ def files(target):
                 yield p
 
 
-AUTEUR = "Fabrice Faniry RANDT"
-VERSION = "2.1"
-COULEUR = False
-TEINTES = {"rouge": "91", "vert": "92", "jaune": "93", "cyan": "96", "gris": "90", "gras": "1"}
-
-
-def c(texte, *styles):
-    if not COULEUR:
-        return str(texte)
-    return f"\033[{';'.join(TEINTES[s] for s in styles)}m{texte}\033[0m"
-
-
-def teinte(score):
-    return "rouge" if score >= 75 else "jaune" if score >= 35 else "vert"
-
-
 def banniere():
     ligne = c("═" * 62, "cyan")
     print(ligne)
@@ -700,22 +787,6 @@ def banniere():
     print("  Détection statique de payloads, reverse shells et shellcodes")
     print(c(f"  Auteur : {AUTEUR}", "vert"))
     print(ligne)
-
-
-def progression(i, total, path, pct=0):
-    """Affiche une barre de progression visuelle avec pourcentage en temps réel."""
-    if sys.stderr.isatty():
-        nom = propre(os.path.basename(path))[:24]
-        global_pct = min(100, int(((i - 1) + pct / 100.0) * 100 / max(1, total)))
-        rempli = round(global_pct / 5)
-        barre = c("━" * rempli, "cyan") + c("─" * (20 - rempli), "gris")
-        ligne = f"\r  [{i}/{total}] {barre} {c(f'{global_pct:>3}%', 'cyan', 'gras')}  {nom:<24}"
-        print(ligne, end="", file=sys.stderr, flush=True)
-
-
-def effacer():
-    if sys.stderr.isatty():
-        print("\r" + " " * 78 + "\r", end="", file=sys.stderr, flush=True)
 
 
 def afficher(r):
@@ -781,21 +852,19 @@ def main():
 
     results, debut = [], time.perf_counter()
     liste = list(files(args[0]))
-    show_prog = not en_json and "-v" not in opts
+    show_steps = not en_json and "-v" not in opts and sys.stderr.isatty()
     try:
         for i, path in enumerate(liste, 1):
-            cb = (lambda pct, idx=i, tot=len(liste), p=path: progression(idx, tot, p, pct)) if show_prog else None
-            if cb:
-                cb(0)
+            if not en_json:
+                print(f"\n{c(f'[{i}/{len(liste)}]', 'cyan', 'gras')} {c('Analyse de :', 'gris')} {c(propre(os.path.basename(path)), 'gras')}", file=sys.stderr, flush=True)
             try:
-                r = analyse(path, progress_cb=cb)
+                r = analyse(path, show_steps=show_steps)
             except Exception as e:
                 log(f"Erreur sur {path} : {e}", level=logging.ERROR)
                 r = {"fichier": path, "type": "?", "score": 0,
                      "verdict": f"ERREUR : {e}", "alertes": []}
             results.append(r)
             if not en_json:
-                effacer()
                 afficher(r)
     except KeyboardInterrupt:
         sys.exit("\nAnalyse interrompue : résultats incomplets.")
