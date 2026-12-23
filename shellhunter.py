@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """ShellHunter : détection statique de payloads et reverse shells.
 Bibliothèque standard uniquement. Les fichiers analysés ne sont jamais exécutés.
-Usage : python shellhunter.py <fichier|dossier> [--json]
+Usage : python shellhunter.py <fichier|dossier> [--json] [-v] [--log=scan.log]
+  -v              affiche les étapes du scan (sur stderr)
+  --log=FICHIER   enregistre le journal détaillé dans un fichier
 """
-import base64, binascii, io, json, math, os, re, sys, zipfile, zlib
+import base64, binascii, io, json, logging, math, os, re, sys, time, zipfile, zlib
 from collections import Counter
 from urllib.parse import unquote_to_bytes
 
@@ -12,6 +14,30 @@ MAX_UNPACK = 20 * 1024 * 1024   # taille max par élément décompressé
 BUDGET = 200 * 1024 * 1024      # total décompressé max (anti zip-bomb)
 MAX_DEPTH = 4                   # profondeur de récursion
 MAX_ITEMS = 2000                # nombre d'éléments max par fichier
+
+LOG = logging.getLogger("shellhunter")
+
+
+def propre(text):
+    """Neutralise les caractères de contrôle venant du fichier analysé."""
+    return "".join(c if c.isprintable() else "?" for c in str(text))
+
+
+def log(message, depth=0, level=logging.INFO):
+    LOG.log(level, "%s%s", "  " * depth, propre(message))
+
+
+def setup_log(verbose, logfile):
+    handlers = []
+    if verbose:
+        handlers.append(logging.StreamHandler(sys.stderr))
+    if logfile:
+        handlers.append(logging.FileHandler(logfile, encoding="utf-8"))
+    for h in handlers or [logging.NullHandler()]:
+        h.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S"))
+        LOG.addHandler(h)
+    LOG.setLevel(logging.INFO)
+    LOG.propagate = False
 
 # (nom, score, expression régulière)
 RULES = [(n, s, re.compile(p, re.I)) for n, s, p in [
@@ -77,6 +103,7 @@ class Scanner:
             text = "".join(c if c.isprintable() else "." for c in text)
             where = "".join(c if c.isprintable() else "?" for c in where)
             self.findings[name] = {"regle": name, "score": score, "ou": where, "preuve": text}
+            log(f"ALERTE +{score} {name} dans {where} : {text}", level=logging.WARNING)
 
     def child(self, data, where, depth):
         if len(data) < 8 or self.budget <= 0:
@@ -93,6 +120,7 @@ class Scanner:
             return
         self.seen.add(key)
         self.items += 1
+        log(f"Couche {self.items} : {where} ({kind(data)}, {len(data)} octets)", depth)
 
         for name, score, rx in RULES:
             # les marqueurs PDF n'ont de sens que dans un PDF
@@ -197,6 +225,8 @@ class Scanner:
 
 def analyse(path):
     s = Scanner()
+    start = time.perf_counter()
+    log(f"=== Début : {path}")
     with open(path, "rb") as f:
         data = f.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
@@ -204,6 +234,7 @@ def analyse(path):
         data = data[:MAX_FILE]
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     real = kind(data)
+    log(f"Lu : {len(data)} octets, type={real}, entropie={entropy(data):.2f}")
     if ext in EXPECTED and data and real not in EXPECTED[ext]:
         danger = real in ("exe", "elf", "dex")
         s.add("Extension trompeuse", 70 if danger else 25, path, f".{ext} mais contenu {real}".encode())
@@ -212,6 +243,8 @@ def analyse(path):
     # Score : indice le plus fort + 25 % des autres, plafonné à 100
     score = min(100, int(found[0]["score"] + 0.25 * sum(x["score"] for x in found[1:]))) if found else 0
     verdict = "MALVEILLANT PROBABLE" if score >= 75 else "SUSPECT" if score >= 35 else "RIEN DÉTECTÉ"
+    log(f"=== Fin : {verdict} {score}/100, {s.items} couche(s), "
+        f"{time.perf_counter() - start:.3f} s")
     return {"fichier": path, "type": real, "score": score, "verdict": verdict, "alertes": found}
 
 
@@ -226,14 +259,22 @@ def files(target):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--json"]
+    opts = sys.argv[1:]
+    logfile = next((a[6:] for a in opts if a.startswith("--log=")), None)
+    args = [a for a in opts if a not in ("--json", "-v") and not a.startswith("--log=")]
     if len(args) != 1 or not os.path.exists(args[0]):
         sys.exit(__doc__)
+    # le journal ne doit pas écraser ni alimenter un fichier analysé
+    target = os.path.realpath(args[0])
+    if logfile and os.path.commonpath([target, os.path.realpath(logfile)]) == target:
+        sys.exit("Placez le fichier journal hors de la cible analysée.")
+    setup_log("-v" in opts, logfile)
     results = []
     for path in files(args[0]):
         try:
             results.append(analyse(path))
         except Exception as e:
+            log(f"Erreur sur {path} : {e}", level=logging.ERROR)
             results.append({"fichier": path, "type": "?", "score": 0,
                             "verdict": f"ERREUR : {e}", "alertes": []})
     if "--json" in sys.argv:
