@@ -1,0 +1,11 @@
+# ShellHunter v2.1 - Dépendances Python
+# Auteur : Fabrice Faniry RANDT
+#
+# Aucune dépendance externe n'est requise pour exécuter ShellHunter.
+# Ce projet utilise exclusivement la bibliothèque standard de Python (>= 3.8).
+#
+# Modules standards utilisés :
+# base64, binascii, codecs, collections, io, json, logging, math,
+# os, re, struct, sys, time, urllib.parse, zipfile, zlib
+#
+
