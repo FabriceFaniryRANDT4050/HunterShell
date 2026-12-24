@@ -63,7 +63,9 @@ Code de sortie : `1` si un fichier atteint 35 points, si une erreur survient ou 
 
 ## Limites de sécurité du scan
 
-Valeurs modifiables dans `shellhunter/config.py` : 50 Mo lus par fichier, 20 Mo par élément décompressé, 200 Mo décompressés au total, profondeur 4 et 2 000 éléments. L'analyse AST se limite à 2 Mo (`AST_MAX` dans `analyse_ast.py`).
+Valeurs modifiables dans `shellhunter/config.py` : analyse approfondie en mémoire jusqu'à 50 Mio ; au-delà, scan en flux avec mémoire bornée, jusqu'à 200 Go (200 000 000 000 octets). Le scan en flux recherche les signatures et shellcodes sur tout le contenu pris en charge, calcule le SHA-256 complet et vérifie l'entropie par échantillonnage ; il ne décode pas récursivement les contenus et n'analyse pas les structures internes des archives. Une alerte signale cette analyse approfondie limitée. Au-delà de 200 Go, seule cette limite est scannée, mais le SHA-256 reste calculé sur tout le fichier.
+
+Les limites des conteneurs restent de 20 Mo par élément décompressé, 200 Mo décompressés au total, profondeur 4 et 2 000 éléments. L'analyse AST se limite à 2 Mo (`AST_MAX` dans `analyse_ast.py`).
 
 ## Limites de détection
 
